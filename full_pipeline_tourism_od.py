@@ -1,17 +1,8 @@
 
-
-
-
-
-
-
-
-
-
 import pandas as pd
 import numpy as np
 import statsmodels.formula.api as smf
-import statsmodels.api as sm
+from scipy.optimize import minimize_scalar
 import lightgbm as lgb
 from pathlib import Path
 import time
@@ -20,54 +11,172 @@ import gc
 
 warnings.filterwarnings('ignore')
 
-
-
-
-DATA_DIR = Path(r"D:\旅游流动\旅游流结果")
-OUTPUT_DIR = DATA_DIR
+# ── 路径（相对于本脚本所在文件夹）──────────────────────────────────
+SCRIPT_DIR = Path(__file__).resolve().parent
+DATA_DIR = SCRIPT_DIR / "研究数据" if (SCRIPT_DIR / "研究数据").is_dir() else SCRIPT_DIR
+OUTPUT_DIR = SCRIPT_DIR / "旅游流结果_迁徙波动"
 OUTPUT_DIR.mkdir(exist_ok=True)
-
 
 FILE_CITY_DIM = DATA_DIR / "城市维表.csv"
 FILE_TOURISM_RAW = DATA_DIR / "国内旅游人数.xlsx"
-FILE_POI = DATA_DIR / "city_year_tourism_poi_counts.csv"
+SCENIC_DIR = DATA_DIR / "全国A级景区数据2023矢量版"
+FILE_SCENIC_POINTS = SCENIC_DIR / "2023年全国A级景区数据"
+FILE_CITY_POLYGONS = SCENIC_DIR / "市"
 FILE_EDGES = DATA_DIR / "Edges_City_By_Departure_Date.csv"
 FILE_CALENDAR = DATA_DIR / "逐日日历_2012-2021.csv"
 FILE_DISTANCE = DATA_DIR / "city_distance_matrix_339.csv"
 FILE_CITY_PANEL = DATA_DIR / "中国城市数据面板数据（2000-2024年）.xlsx"
-
-
 CLIMATE_DIR = DATA_DIR
+MIGRATION_DIR = DATA_DIR
 
+# ── 参数 ──────────────────────────────────────────────────────────
 YEARS = list(range(2012, 2022))
-
-
-
+FLUCT_WINDOW = ("2018-06-01", "2019-12-31")
 SKIP_PREDICT_IF_EXISTS = True
 
+_missing = [p.name for p in [FILE_CITY_DIM, FILE_TOURISM_RAW, FILE_EDGES, FILE_CALENDAR, FILE_DISTANCE,
+                             FILE_CITY_PANEL, FILE_SCENIC_POINTS.with_suffix(".shp"),
+                             FILE_CITY_POLYGONS.with_suffix(".shp")] if not p.exists()]
+if _missing:
+    raise FileNotFoundError(f"在 {DATA_DIR} 中缺少以下文件: {_missing}")
+
 print("=" * 70)
-print("城市级逐日旅游OD流量预测 — 完整Pipeline")
+print("中国城市间逐日旅游流数据集（2012–2021）构建")
 print(f"数据目录: {DATA_DIR}")
 print(f"年份范围: {YEARS[0]}-{YEARS[-1]}")
 print("=" * 70)
 
 
+import struct
+
+GRADE_SCORE = {"5A": 5, "4A": 4, "3A": 3, "2A": 2, "1A": 1}
+SCENIC_COLS = ["n_5A", "n_4A", "n_3A", "n_12A", "scenic_score"]
 
 
+def _read_dbf(path, encoding):
+    with open(path, "rb") as f:
+        h = f.read(32)
+        n = struct.unpack("<I", h[4:8])[0]
+        hl, rl = struct.unpack("<HH", h[8:12])
+        fields = []
+        while True:
+            b = f.read(32)
+            if b[0] == 0x0D:
+                break
+            fields.append((b[:11].split(b"\0")[0].decode(encoding, "replace"), b[16]))
+        f.seek(hl)
+        rows = []
+        for _ in range(n):
+            r = f.read(rl)
+            pos, row = 1, {}
+            for name, ln in fields:
+                row[name] = r[pos:pos + ln].decode(encoding, "replace").strip()
+                pos += ln
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _read_polygons(path):
+    polys = []
+    with open(path, "rb") as f:
+        f.seek(100)
+        while True:
+            hdr = f.read(8)
+            if len(hdr) < 8:
+                break
+            rec = f.read(struct.unpack(">i", hdr[4:8])[0] * 2)
+            if struct.unpack("<i", rec[:4])[0] == 0:
+                polys.append((None, []))
+                continue
+            bbox = struct.unpack("<4d", rec[4:36])
+            nparts, npts = struct.unpack("<2i", rec[36:44])
+            parts = list(struct.unpack(f"<{nparts}i", rec[44:44 + 4 * nparts]))
+            xy = np.frombuffer(rec[44 + 4 * nparts:44 + 4 * nparts + 16 * npts], dtype="<f8").reshape(-1, 2)
+            polys.append((bbox, [xy[s:e] for s, e in zip(parts, parts[1:] + [npts])]))
+    return polys
+
+
+def _points_in_polygon(px, py, rings):
+    inside = np.zeros(len(px), bool)
+    for r in rings:
+        x1, y1, x2, y2 = r[:-1, 0], r[:-1, 1], r[1:, 0], r[1:, 1]
+        for k in range(0, len(x1), 4000):
+            a = slice(k, k + 4000)
+            X1, Y1, X2, Y2 = x1[a][None], y1[a][None], x2[a][None], y2[a][None]
+            cond = (Y1 > py[:, None]) != (Y2 > py[:, None])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                xint = X1 + (py[:, None] - Y1) * (X2 - X1) / (Y2 - Y1)
+            inside ^= ((cond & (px[:, None] < xint)).sum(axis=1) % 2).astype(bool)
+    return inside
+
+
+def build_scenic_table():
+    """返回 DataFrame[city, year, n_5A, n_4A, n_3A, n_12A, scenic_score]。"""
+    cache = OUTPUT_DIR / "city_scenic_A_2023.csv"
+    dim0 = pd.read_csv(FILE_CITY_DIM, encoding="utf-8-sig")[["city_name", "city_code_ref"]]
+    dim0["city_name"] = dim0["city_name"].str.strip()
+    if not cache.exists():
+        pts = _read_dbf(FILE_SCENIC_POINTS.with_suffix(".dbf"), "gbk")
+        col = {c.lower(): c for c in pts.columns}
+        pts["lng"] = pd.to_numeric(pts[col["lng_wgs84"]], errors="coerce")
+        pts["lat"] = pd.to_numeric(pts[col["lat_wgs84"]], errors="coerce")
+        pts["grade"] = pts["等级"].str.upper().str.strip()
+        pts = pts[pts.grade.isin(GRADE_SCORE) & pts.lng.between(70, 140)
+                  & pts.lat.between(0, 60)].reset_index(drop=True)
+        attr = _read_dbf(FILE_CITY_POLYGONS.with_suffix(".dbf"), "utf-8")
+        attr["code"] = attr["市代码"].str[-6:].astype(int).replace({371200: 370100})
+        polys = _read_polygons(FILE_CITY_POLYGONS.with_suffix(".shp"))
+        px, py = pts.lng.values, pts.lat.values
+        owner = np.full(len(pts), -1)
+        for k, (bbox, rings) in enumerate(polys):
+            if bbox is None:
+                continue
+            cand = np.where((owner < 0) & (px >= bbox[0]) & (px <= bbox[2])
+                            & (py >= bbox[1]) & (py <= bbox[3]))[0]
+            if len(cand):
+                owner[cand[_points_in_polygon(px[cand], py[cand], rings)]] = k
+        miss = np.where(owner < 0)[0]
+        if len(miss):
+            verts = np.vstack([np.c_[r, np.full(len(r), k)] for k, (_, rings) in enumerate(polys) for r in rings])
+            for i in miss:
+                d2 = (verts[:, 0] - px[i]) ** 2 + (verts[:, 1] - py[i]) ** 2
+                if d2.min() <= 0.04:
+                    owner[i] = int(verts[d2.argmin(), 2])
+        pts["code"] = np.where(owner >= 0, attr.code.values[np.maximum(owner, 0)], -1)
+        cnt = pts.pivot_table(index="code", columns="grade", values="lng", aggfunc="size", fill_value=0)
+        cnt = cnt.reindex(columns=list(GRADE_SCORE), fill_value=0)
+        tab = dim0.merge(cnt, left_on="city_code_ref", right_index=True, how="left").fillna(0)
+        tab["n_5A"], tab["n_4A"], tab["n_3A"] = tab["5A"], tab["4A"], tab["3A"]
+        tab["n_12A"] = tab["2A"] + tab["1A"]
+        tab["scenic_score"] = sum(tab[g] * s for g, s in GRADE_SCORE.items())
+        no_a = tab.city_code_ref // 10000 >= 71
+        tab.loc[no_a, SCENIC_COLS] = np.nan
+        tab = tab.rename(columns={"city_name": "city"})[["city"] + SCENIC_COLS]
+        tab.to_csv(cache, index=False, encoding="utf-8-sig")
+        print(f"  A级景区: 有效景区点 {len(pts):,} 个，落入行政区面外 {len(miss)} 个；"
+              f"得分缺失城市 {tab.loc[tab.scenic_score.isna(), 'city'].tolist()}")
+    tab = pd.read_csv(cache, encoding="utf-8-sig")
+    out = tab.merge(pd.DataFrame({"year": YEARS}), how="cross")
+    return out[["city", "year"] + SCENIC_COLS]
+
+
+print("\n[Step0] A级景区旅游资源禀赋...")
+scenic_cy = build_scenic_table()
+print(f"  {scenic_cy.city.nunique()} 城市 × {len(YEARS)} 年；得分中位数 "
+      f"{scenic_cy.scenic_score.median():.0f}，最高 "
+      f"{scenic_cy.loc[scenic_cy.scenic_score.idxmax(), 'city']} {scenic_cy.scenic_score.max():.0f}")
 
 print("\n\n")
-print("╔" + "═" * 68 + "╗")
-print("║          STEP 1: 年度旅游人数补全 (Log-linear OLS)           ║")
-print("╚" + "═" * 68 + "╝")
+print("STEP 1: 年度旅游人数补全 (Log-linear OLS)")
+print("-" * 70)
 print("""
-模型: ln(Tourist_it) = β·ln(POI_it) + δ_{province(i), t} + ε
+模型: ln(Tourist_it) = β·ln(1 + A级景区得分_i) + δ_{province(i), t} + ε
   - δ_{province, year} 吸收省级年度共同变化
-  - β 刻画POI资源禀赋对旅游人数的边际贡献
+  - β 刻画A级景区资源禀赋对旅游人数的边际贡献（得分 = 5×5A+4×4A+3×3A+2×2A+1×1A）
   - Duan (1983) smearing estimator 偏差修正
 """)
 
 t0 = time.time()
-
 OUTLIER_THRESHOLD = np.log(10)
 
 
@@ -93,19 +202,14 @@ tourism_long = tourism_long[["省份", "城市", "year", "tourists_10k"]].rename
     columns={"城市": "city_name", "省份": "province"}
 )
 
-poi = pd.read_csv(FILE_POI, encoding="utf-8-sig")
-poi["city"] = poi["city"].str.strip()
-poi["province"] = poi["province"].str.strip()
-poi = poi[poi["year"].isin(YEARS)].copy()
 print(f"  城市维表: {len(dim)} 城市")
 print(f"  旅游人数: {len(tourism_long)} 条")
-print(f"  POI数据: {len(poi)} 条")
+print(f"  A级景区数据: {len(scenic_cy)} 条")
 
 
 print("[Step1] 2/6 异常值清洗...")
 
 def detect_extreme_outliers(group):
-
     vals = group["tourists_10k"].dropna()
     if len(vals) < 3:
         group["is_outlier"] = False
@@ -127,28 +231,21 @@ tourism_long.loc[tourism_long["is_outlier"], "tourists_10k"] = np.nan
 
 print("[Step1] 3/6 构建面板...")
 
-province_map_step1 = (
-    poi[poi["city"].isin(dim["city_name"])]
-    .groupby("city")["province"].first().to_dict()
-)
+province_map_step1 = dict(zip(dim["city_name"], (dim["city_code_ref"] // 10000).astype(str)))
 
 panel_step1 = pd.MultiIndex.from_product(
     [dim["city_name"], YEARS], names=["city_name", "year"]
 ).to_frame(index=False)
 panel_step1["province"] = panel_step1["city_name"].map(province_map_step1)
 
-poi_subset = poi[["city", "year", "uniq10_n"]].rename(
-    columns={"city": "city_name", "uniq10_n": "poi_total"}
-)
-panel_step1 = panel_step1.merge(poi_subset, on=["city_name", "year"], how="left")
+scenic_subset = scenic_cy[["city", "year", "scenic_score"]].rename(columns={"city": "city_name"})
+panel_step1 = panel_step1.merge(scenic_subset, on=["city_name", "year"], how="left")
 panel_step1 = panel_step1.merge(
     tourism_long[["city_name", "year", "tourists_10k"]],
     on=["city_name", "year"], how="left",
 )
 
-poi_city_mean = panel_step1.groupby("city_name")["poi_total"].transform("mean")
-panel_step1["poi_total"] = panel_step1["poi_total"].fillna(poi_city_mean)
-panel_step1["ln_poi"] = np.log(panel_step1["poi_total"])
+panel_step1["ln_scenic"] = np.log1p(panel_step1["scenic_score"])
 panel_step1["ln_tourists"] = np.log(panel_step1["tourists_10k"])
 panel_step1["has_obs"] = panel_step1["tourists_10k"].notna()
 panel_step1["prov_year"] = panel_step1["province"] + "_" + panel_step1["year"].astype(str)
@@ -162,12 +259,12 @@ print("[Step1] 4/6 Log-linear OLS...")
 train_step1 = panel_step1[panel_step1["has_obs"]].copy()
 train_prov_years = set(train_step1["prov_year"].unique())
 
-model_step1 = smf.ols("ln_tourists ~ ln_poi + C(prov_year)", data=train_step1).fit()
+model_step1 = smf.ols("ln_tourists ~ ln_scenic + C(prov_year)", data=train_step1).fit()
 
 print(f"  R² = {model_step1.rsquared:.4f} | Adj R² = {model_step1.rsquared_adj:.4f} | "
       f"N = {model_step1.nobs:.0f}")
-print(f"  POI弹性 β = {model_step1.params['ln_poi']:.4f} "
-      f"(p = {model_step1.pvalues['ln_poi']:.2e})")
+print(f"  A级景区得分弹性 β = {model_step1.params['ln_scenic']:.4f} "
+      f"(p = {model_step1.pvalues['ln_scenic']:.2e})")
 
 
 print("[Step1] 5/6 预测缺失值...")
@@ -221,7 +318,7 @@ print(f"  ratio ∈ [0.5, 2]: {((both['ratio']>=0.5)&(both['ratio']<=2)).mean()*
 print(f"  MAPE: {(both['ratio']-1).abs().mean()*100:.1f}%")
 
 output_step1 = panel_step1[[
-    "city_name", "year", "province", "poi_total",
+    "city_name", "year", "province", "scenic_score",
     "tourists_10k", "pred_adj_10k", "tourists_final_10k", "has_obs"
 ]].copy()
 output_step1 = output_step1.rename(columns={
@@ -235,7 +332,6 @@ output_step1.to_csv(step1_path, index=False, encoding="utf-8-sig")
 print(f"  输出: {step1_path}")
 print(f"  {output_step1['city_name'].nunique()} 城市 × {len(YEARS)} 年 = {len(output_step1)} 行")
 
-
 summary_path = OUTPUT_DIR / "ols_model_summary.txt"
 with open(summary_path, "w", encoding="utf-8") as f:
     f.write(str(model_step1.summary()))
@@ -244,40 +340,140 @@ with open(summary_path, "w", encoding="utf-8") as f:
 
 print(f"\n  Step 1 完成, 耗时 {time.time()-t0:.1f}s")
 
-
 del train_step1, tourism_long, tourism_wide, both
 gc.collect()
 
 
+FLUCT_HOLIDAY_GROUPS = {
+    "h_newyear": ["元旦"], "h_qingming": ["清明节"], "h_labor": ["劳动节"], "h_dragon": ["端午节"],
+    "h_midautumn": ["中秋节"], "h_national": ["国庆节", "中秋节+国庆节", "国庆节+中秋节"],
+    "h_other": ["抗战胜利70周年纪念日"],
+}
 
 
+def fluct_design(c):
+    """日历波动特征（不含季节、不含春节）。c: 以日期为索引的日历表。"""
+    ds, hn, st = c["day_status"], c["holiday_name"].fillna(""), c["holiday_stage"]
+    rest = ds.eq("节假日休息日")
+    f = {f"wd{k}": c["weekday_num"].eq(k) for k in range(2, 8)}
+    f["adj_workday"] = ds.eq("调休工作日")
+    for k, v in FLUCT_HOLIDAY_GROUPS.items():
+        f[k] = rest & hn.isin(v)
+    f["hol_first"] = rest & st.eq("假期开始") & ~hn.eq("春节")
+    f["hol_last"] = rest & st.eq("假期结束") & ~hn.eq("春节")
+    not_cny = c["cny_40d_window_proxy"].ne(1)
+    for k, v in [("pre_1_3", "节前1-3天"), ("pre_4_7", "节前4-7天"), ("post_1_3", "节后1-3天"), ("post_4_7", "节后4-7天")]:
+        f[k] = st.eq(v) & not_cny
+    return pd.DataFrame(f, index=c.index).astype(float)
 
+
+def load_migration_inflow(city_names):
+    """城市逐日迁入强度（只用实际迁徙指数 realIdx），缓存到输出文件夹。"""
+    cache = OUTPUT_DIR / "mig_city_inflow_daily.csv"
+    if cache.exists():
+        x = pd.read_csv(cache, index_col=0, encoding="utf-8-sig")
+        x.index = pd.to_datetime(x.index)
+        return x.reindex(columns=city_names).fillna(0.0)
+    dim0 = pd.read_csv(FILE_CITY_DIM, encoding="utf-8-sig")
+    code2idx = {int(c): i for i, c in enumerate(dim0["city_code_ref"])}
+    name_pos = {n: i for i, n in enumerate(city_names)}
+    code2idx = {c: name_pos.get(str(dim0["city_name"].iloc[i]).strip()) for c, i in code2idx.items()}
+    code2idx = {c: i for c, i in code2idx.items() if i is not None}
+    if 370100 in code2idx:
+        code2idx[371200] = code2idx[370100]
+    years = sorted(int(p.name) for p in MIGRATION_DIR.iterdir()
+                   if p.is_dir() and p.name.isdigit() and len(p.name) == 4)
+    if not years:
+        raise FileNotFoundError(f"在 {MIGRATION_DIR} 下没有找到迁徙数据年份文件夹（如 2018/）")
+    mdates = pd.date_range(f"{years[0]}-01-01", f"{years[-1]}-12-31")
+    dpos = pd.Series(np.arange(len(mdates)), index=mdates)
+    acc = np.zeros((len(mdates), len(city_names)))
+    seen = np.zeros(len(mdates), bool)
+    for y in years:
+        files = sorted((MIGRATION_DIR / str(y)).glob("*.csv"))
+        for f in files:
+            try:
+                o = code2idx.get(int(f.stem))
+            except ValueError:
+                continue
+            if o is None:
+                continue
+            d = pd.read_csv(f, usecols=["date", "adcode", "realIdx"], encoding="utf-8-sig").dropna(subset=["realIdx"])
+            d["date"] = pd.to_datetime(d["date"])
+            d["j"] = d["adcode"].astype(int).map(code2idx)
+            d = d[d["j"].notna() & d["date"].isin(mdates)]
+            d = d[d["j"] != o]
+            t = dpos.reindex(d["date"]).values
+            np.add.at(acc, (t, d["j"].astype(int).values), d["realIdx"].values)
+            seen[np.unique(t)] = True
+        print(f"  迁徙数据 {y}: {len(files)} 个出发城市文件")
+    x = pd.DataFrame(acc[seen], index=mdates[seen], columns=city_names)
+    x.to_csv(cache, encoding="utf-8-sig")
+    return x
+
+
+def build_fluctuation(city_names):
+    """返回 DataFrame（2012–2021 每天 × 城市）：对数波动形态 g_jt。"""
+    q = 1.0 / 3600.0
+    calm = pd.read_csv(FILE_CALENDAR, encoding="utf-8-sig")
+    calm["flow_date"] = pd.to_datetime(calm["flow_date"])
+    calm = calm.set_index("flow_date")
+    inflow = load_migration_inflow(city_names)
+    Y = np.log(inflow.values + q)
+    cm = calm.reindex(inflow.index)
+    F = fluct_design(cm)
+    ym = pd.get_dummies(cm.index.to_period("M").astype(str), prefix="ym").astype(float).values
+    moy = pd.get_dummies(cm["flow_month"].astype(int).astype(str), prefix="m").astype(float).values
+    cny = pd.get_dummies(cm["days_from_cny"].clip(-25, 26).astype(int).astype(str), prefix="c").astype(float)
+    cny = cny.drop(columns=["c_26"], errors="ignore").values
+    w0, w1 = (pd.Timestamp(x) for x in FLUCT_WINDOW)
+    win = (inflow.index >= w0) & (inflow.index <= w1)
+    X1 = np.hstack([F.values, ym, cny])[win]
+    b1 = np.linalg.solve(X1.T @ X1 + 1e-4 * np.eye(X1.shape[1]), X1.T @ Y[win])
+    coef = b1[:F.shape[1]]
+    X2 = np.hstack([F.values, moy, cny])
+    b2 = np.linalg.solve(X2[win].T @ X2[win] + 1e-4 * np.eye(X2.shape[1]), X2[win].T @ Y[win])
+    covid = inflow.index >= pd.Timestamp("2020-01-01")
+    S = pd.DataFrame(0.0, index=inflow.index, columns=city_names)
+    if covid.any():
+        S.loc[covid] = np.clip(Y[covid] - X2[covid] @ b2, -5, 2)
+    all_dates = pd.date_range(f"{YEARS[0]}-01-01", f"{YEARS[-1]}-12-31")
+    G = pd.DataFrame(fluct_design(calm.reindex(all_dates)).values @ coef, index=all_dates, columns=city_names)
+    G = G.add(S.reindex(all_dates).fillna(0.0), fill_value=0.0)
+    eff = pd.DataFrame(coef, index=F.columns, columns=city_names).median(axis=1)
+    print("  日历波动效应（全国城市中位数，ln 迁入）: "
+          + "，".join(f"{k} {v:+.2f}" for k, v in eff.items()))
+    if covid.any():
+        print(f"  疫情冲击（全国城市平均）: 2020-02 {S.loc['2020-02'].mean().mean():+.2f}，"
+              f"2021 全年 {S.loc['2021'].mean().mean():+.2f}")
+    return G
+
+
+print("\n[Step2] 迁徙波动特征...")
+_dim_names = pd.read_csv(FILE_CITY_DIM, encoding="utf-8-sig")["city_name"].str.strip().tolist()
+fluct_log = build_fluctuation(_dim_names)
+print(f"  波动形态: {fluct_log.shape[0]} 天 × {fluct_log.shape[1]} 城市")
 
 print("\n\n")
-print("╔" + "═" * 68 + "╗")
-print("║   STEP 3: 逐日旅游人数分配 (LightGBM + 环境/日历/城市特征)   ║")
-print("╚" + "═" * 68 + "╝")
+print("STEP 3: 逐日旅游人数分配 (LightGBM + 环境/日历/城市特征)")
+print("-" * 70)
 print("""
 模型: LightGBM梯度提升决策树
       目标: 城市级逐日旅游出行量 (ln(1+y))
-      特征: 气候 + 日历结构 + 城市属性 + 城市月度季节形态(仅训练集城市)
+      特征: 气候 + 日历结构 + 城市属性(A级景区 + 社会经济) + 城市月度季节形态(仅训练集城市)
       缺失: 气候按城市-月气候态填补, 其余保留NaN交LightGBM原生处理
-      约束: Tourist_daily(i,d) = Annual(i,y) × pred(i,d) / Σ_d pred(i,d')
+      约束: Tourist_daily(i,d) = Annual(i,y) × w(i,d) / Σ_d w(i,d')
+      w(i,d) = pred(i,d) × exp(λ·迁徙波动(i,d))，λ 由游记逐日计数估计
 """)
 
 t1 = time.time()
 
-
-
-
 print("[Step3] PART 1: 加载基础数据...")
-
 
 panel_s3 = pd.read_csv(step1_path)
 panel_cities = sorted(panel_s3["city_name"].unique())
 province_map = panel_s3.groupby("city_name")["province"].first().to_dict()
 print(f"  年度面板: {len(panel_cities)}城市")
-
 
 edges = pd.read_csv(FILE_EDGES,
                     usecols=["Flow_Date", "Target_City_ZH", "Trip_Count"])
@@ -291,9 +487,6 @@ city_daily_trips['year'] = city_daily_trips['date'].dt.year
 print(f"  城市日度训练样本: {len(city_daily_trips):,}条, "
       f"{city_daily_trips.city_name.nunique()}城市")
 
-
-
-
 all_train_cities = city_daily_trips['city_name'].unique().copy()
 np.random.seed(42)
 np.random.shuffle(all_train_cities)
@@ -301,7 +494,6 @@ n_train_cities = int(len(all_train_cities) * 0.8)
 train_city_set = set(all_train_cities[:n_train_cities])
 val_city_set = set(all_train_cities[n_train_cities:])
 print(f"  城市划分: 训练{len(train_city_set)}城市 / 验证{len(val_city_set)}城市")
-
 
 print("  计算城市月度季节形态 (仅训练集城市)...")
 edges_seasonal = edges[edges['Target_City_ZH'].isin(train_city_set)].copy()
@@ -317,12 +509,10 @@ city_month_agg = city_month_agg.merge(city_total_diary, on='city_name')
 
 city_month_agg['month_ratio'] = city_month_agg['month_trips'] / city_month_agg['total_trips']
 
-
 seasonal_wide = city_month_agg.pivot(index='city_name', columns='month',
                                       values='month_ratio').fillna(0)
 seasonal_wide.columns = [f'seasonal_m{int(m):02d}' for m in seasonal_wide.columns]
 seasonal_wide = seasonal_wide.reset_index()
-
 
 all_339_cities = list(province_map.keys())
 seasonal_wide = (pd.DataFrame({'city_name': all_339_cities})
@@ -331,7 +521,6 @@ seasonal_cols_12 = [f'seasonal_m{m:02d}' for m in range(1, 13)]
 for col in seasonal_cols_12:
     if col not in seasonal_wide.columns:
         seasonal_wide[col] = np.nan
-
 
 city_total_map = city_total_diary.set_index('city_name')['total_trips'].to_dict()
 fallback_cities_set = set(c for c in all_339_cities
@@ -347,7 +536,6 @@ prov_seasonal_mean = (seasonal_wide[donor_mask]
 
 natl_seasonal_mean = seasonal_wide.loc[donor_mask, seasonal_cols_12].mean()
 
-
 for idx in seasonal_wide.index:
     if seasonal_wide.loc[idx, 'city_name'] in fallback_cities_set:
         prov = seasonal_wide.loc[idx, 'province']
@@ -358,14 +546,12 @@ for idx in seasonal_wide.index:
 
 seasonal_wide[seasonal_cols_12] = seasonal_wide[seasonal_cols_12].fillna(natl_seasonal_mean)
 
-
 seasonal_wide.drop(columns=['seasonal_m01', 'province'], inplace=True)
 seasonal_cols_s3 = [c for c in seasonal_wide.columns if c.startswith('seasonal_m')]
 print(f"  城市季节形态: {seasonal_wide.city_name.nunique()}城市, "
       f"{len(seasonal_cols_s3)}维特征, "
       f"回退城市{len(fallback_cities_set)}个 (其中验证集城市{n_val_fallback}个)")
 del edges_seasonal, city_month_agg, city_total_diary
-
 
 cal = pd.read_csv(FILE_CALENDAR)
 cal["flow_date"] = pd.to_datetime(cal["flow_date"])
@@ -379,7 +565,6 @@ for col in cal_features_s3:
         cal[col] = cal[col].fillna(0)
 print(f"  日历: {len(cal)}天")
 
-
 climate_frames_s3 = []
 for year in YEARS:
     fpath = CLIMATE_DIR / f"城市逐日气候_{year}.csv"
@@ -391,10 +576,6 @@ for year in YEARS:
 climate_all_s3 = pd.concat(climate_frames_s3, ignore_index=True)
 print(f"  气候数据: {len(climate_all_s3):,}条")
 
-
-
-
-
 _clim_tmp = climate_all_s3[['city_name', 'flow_date', 'tmean_c', 'precip_mm']].copy()
 _clim_tmp['month'] = _clim_tmp['flow_date'].dt.month
 climate_norm = (_clim_tmp.groupby(['city_name', 'month'])[['tmean_c', 'precip_mm']]
@@ -405,11 +586,9 @@ print(f"  气候态表: {climate_norm.city_name.nunique()}城市 × 12月 "
       f"({len(climate_norm)}条)")
 del _clim_tmp
 
-
-poi_df_s3 = pd.read_csv(FILE_POI)
-poi_cols_s3 = ['scenic_n', 'museum_n', 'lodging_n', 'resort_n', 'uniq10_n']
-print(f"  POI数据: {poi_df_s3.shape[0]}条")
-
+scenic_s3 = scenic_cy.copy()
+scenic_cols_s3 = SCENIC_COLS
+print(f"  A级景区数据: {scenic_s3.shape[0]}条")
 
 city_panel_s3 = pd.read_excel(FILE_CITY_PANEL, sheet_name='线性插值')
 panel_features_raw_s3 = {
@@ -431,13 +610,7 @@ for col in panel_feats_s3:
     city_panel_s3[col] = city_panel_s3[col].fillna(prov_means_s3[col])
 print(f"  城市面板: {city_panel_s3.city_name.nunique()}城市")
 
-
-
-
-
 print("\n[Step3] PART 2: 特征工程...")
-
-
 
 cal_features_zero_fill = [
     'is_weekend', 'is_adjusted_workday', 'is_official_holiday_period',
@@ -448,13 +621,11 @@ cal_features_zero_fill = [
 ]
 
 
-def build_features_s3(df, climate_all_s3, cal, poi_df_s3, city_panel_s3, seasonal_wide):
+def build_features_s3(df, climate_all_s3, cal, scenic_s3, city_panel_s3, seasonal_wide):
 
     feats = pd.DataFrame(index=df.index)
     df_year = df['year'] if 'year' in df.columns else df['date'].dt.year
 
-    
-    
     clim_merge = df[['city_name', 'date']].merge(
         climate_all_s3.rename(columns={'flow_date': 'date'}),
         on=['city_name', 'date'], how='left')
@@ -463,7 +634,6 @@ def build_features_s3(df, climate_all_s3, cal, poi_df_s3, city_panel_s3, seasona
     feats['tmean_c'] = clim_merge['tmean_c'].fillna(clim_merge['tmean_clim']).values
     feats['precip_mm'] = clim_merge['precip_mm'].fillna(clim_merge['precip_clim']).values
 
-    
     cal_merge = df[['date']].merge(
         cal.rename(columns={'flow_date': 'date'}),
         on='date', how='left')
@@ -483,14 +653,13 @@ def build_features_s3(df, climate_all_s3, cal, poi_df_s3, city_panel_s3, seasona
     feats['postholiday_3d'] = cal_merge['postholiday_3d'].values
     feats['days_to_next_holiday'] = cal_merge['days_to_next_holiday_start'].values
 
-    
-    poi_merge = df[['city_name']].copy()
-    poi_merge['year'] = df_year.values
-    poi_merge = poi_merge.merge(
-        poi_df_s3.rename(columns={'city': 'city_name'}),
+    scenic_merge = df[['city_name']].copy()
+    scenic_merge['year'] = df_year.values
+    scenic_merge = scenic_merge.merge(
+        scenic_s3.rename(columns={'city': 'city_name'}),
         on=['city_name', 'year'], how='left')
-    for col in poi_cols_s3:
-        feats[col] = poi_merge[col].values if col in poi_merge.columns else np.nan
+    for col in scenic_cols_s3:
+        feats[col] = scenic_merge[col].values if col in scenic_merge.columns else np.nan
 
     panel_merge = df[['city_name']].copy()
     panel_merge['year'] = df_year.values
@@ -500,20 +669,13 @@ def build_features_s3(df, climate_all_s3, cal, poi_df_s3, city_panel_s3, seasona
     for col in panel_feats_s3:
         feats[col] = panel_merge[col].values if col in panel_merge.columns else np.nan
 
-    
     season_merge = df[['city_name']].merge(
         seasonal_wide, on='city_name', how='left')
     for col in seasonal_cols_s3:
         feats[col] = season_merge[col].values if col in season_merge.columns else np.nan
 
-    
-    
-    
-    
-    
     feats[cal_features_zero_fill] = feats[cal_features_zero_fill].fillna(0)
     return feats
-
 
 
 print("  构建训练集特征...")
@@ -522,21 +684,16 @@ city_daily_trips = city_daily_trips.merge(
     on='date', how='left')
 
 train_features_s3 = build_features_s3(city_daily_trips, climate_all_s3,
-                                       cal, poi_df_s3, city_panel_s3, seasonal_wide)
+                                       cal, scenic_s3, city_panel_s3, seasonal_wide)
 feature_cols_s3 = list(train_features_s3.columns)
 print(f"  特征维度: {len(feature_cols_s3)}")
 print(f"  特征列表: {feature_cols_s3}")
-
-
-
-
 
 print("\n[Step3] PART 3: 训练LightGBM模型...")
 
 X_s3 = train_features_s3.values.astype(np.float32)
 y_s3 = city_daily_trips['trips'].values.astype(np.float32)
 y_s3_log = np.log1p(y_s3)
-
 
 train_mask_s3 = city_daily_trips['city_name'].isin(train_city_set)
 val_mask_s3 = ~train_mask_s3
@@ -581,7 +738,6 @@ lgb_model_s3 = lgb.train(
 print(f"\n  最佳迭代: {lgb_model_s3.best_iteration}")
 print(f"  验证RMSE: {lgb_model_s3.best_score['valid_1']['rmse']:.4f}")
 
-
 step3_metrics = {
     'best_iteration': lgb_model_s3.best_iteration,
     'max_rounds': 2000,
@@ -595,7 +751,6 @@ step3_metrics = {
 pd.DataFrame([step3_metrics]).to_csv(
     OUTPUT_DIR / "step3_model_metrics.csv", index=False, encoding='utf-8-sig')
 
-
 importance_s3 = pd.DataFrame({
     'feature': feature_cols_s3,
     'importance': lgb_model_s3.feature_importance(importance_type='gain')
@@ -606,14 +761,10 @@ for _, row in importance_s3.head(10).iterrows():
 importance_s3.to_csv(OUTPUT_DIR / "step3_feature_importance.csv",
                      index=False, encoding='utf-8-sig')
 
-
-
-
-
 print("\n[Step3] PART 4: 全量预测并约束归一化...")
 
-
 results_s3 = []
+pred_store = {}
 
 for year in YEARS:
     cal_year = cal[cal["flow_year"] == year].copy()
@@ -628,35 +779,69 @@ for year in YEARS:
     if len(year_cities) == 0:
         continue
 
-    
     pred_df = pd.DataFrame({
         'city_name': np.repeat(year_cities, n_days),
         'date': np.tile(dates_year, len(year_cities)),
     })
     pred_df['year'] = year
 
-    
-    pred_feats = build_features_s3(pred_df, climate_all_s3, cal, poi_df_s3, city_panel_s3, seasonal_wide)
+    pred_feats = build_features_s3(pred_df, climate_all_s3, cal, scenic_s3, city_panel_s3, seasonal_wide)
     X_pred = pred_feats.values.astype(np.float32)
 
-    
     y_pred_log = lgb_model_s3.predict(X_pred, num_iteration=lgb_model_s3.best_iteration)
-    y_pred = np.expm1(y_pred_log)
-    y_pred = np.maximum(y_pred, 0.0)
+    y_pred = np.maximum(np.expm1(y_pred_log), 0.0)
 
-    
-    
-    
-    n_cities_year = len(year_cities)
     annual_totals = (panel_year.set_index('city_name')['tourists_final_10k']
                      .reindex(year_cities).to_numpy(dtype=np.float64))
-    pred_mat = y_pred.reshape(n_cities_year, n_days)
+    pred_store[year] = (year_cities, dates_year, y_pred.reshape(len(year_cities), n_days), annual_totals)
+    del pred_df, pred_feats, X_pred, y_pred_log, y_pred
+    gc.collect()
+
+blog = city_daily_trips.pivot_table(index='date', columns='city_name', values='trips', aggfunc='sum')
+G_y, N_y, P_y = [], [], []
+for year, (yc, dts, pm, _) in pred_store.items():
+    idx = pd.DatetimeIndex(dts)
+    G_y.append(fluct_log.reindex(index=idx, columns=yc).fillna(0.0).to_numpy().T)
+    N_y.append(blog.reindex(index=idx, columns=yc).fillna(0.0).to_numpy().T)
+    P_y.append(np.log(np.maximum(pm, 1e-12)))
+
+def loglik(l, w=None):
+    ll = 0.0
+    for G, N, LP in zip(G_y, N_y, P_y):
+        if w is not None:
+            N = N * w[:len(N), None]
+        U = LP + l * G
+        U = U - U.max(axis=1, keepdims=True)
+        logp = U - np.log(np.exp(U).sum(axis=1, keepdims=True))
+        ll += float((N * logp).sum())
+    return ll
+
+fit = lambda w=None: minimize_scalar(lambda l: -loglik(l, w), bounds=(0.0, 3.0), method="bounded").x
+lam_hat = fit()
+rng = np.random.default_rng(42)
+n_max = max(len(g) for g in G_y)
+boots = []
+for _ in range(30):
+    boots.append(fit(np.bincount(rng.integers(0, n_max, n_max), minlength=n_max).astype(float)))
+lo, hi = np.percentile(boots, [2.5, 97.5])
+gain = loglik(lam_hat) - loglik(0.0)
+print(f"  迁徙波动强度 λ = {lam_hat:.3f}（城市自助法 95% 区间 {lo:.3f}–{hi:.3f}）；"
+      f"相对 λ=0 对数似然提高 {gain:.1f}")
+lam = lam_hat
+with open(OUTPUT_DIR / "migration_fluctuation_lambda.txt", "w", encoding="utf-8") as f:
+    f.write(f"lambda_hat={lam_hat}\nci95=({lo},{hi})\nloglik_gain_vs_0={gain}\nlambda_used={lam}\n")
+
+for year, (year_cities, dates_year, pred_mat, annual_totals) in pred_store.items():
+    n_cities_year, n_days = pred_mat.shape
+    if lam > 0:
+        G = fluct_log.reindex(index=pd.DatetimeIndex(dates_year), columns=year_cities).fillna(0.0).to_numpy().T
+        pred_mat = pred_mat * np.exp(lam * (G - G.mean(axis=1, keepdims=True)))
     row_sums = pred_mat.sum(axis=1)
 
     ok = row_sums > 0
     ratio = np.zeros(n_cities_year, dtype=np.float64)
     ratio[ok] = annual_totals[ok] / row_sums[ok]
-    
+
     scaled = np.where(ok[:, None],
                       pred_mat * ratio[:, None],
                       (annual_totals / n_days)[:, None])
@@ -666,14 +851,10 @@ for year in YEARS:
         'date': np.tile(dates_year, n_cities_year),
         'tourists_10k': scaled.ravel(),
     }))
-    print(f"    {year}: {n_cities_year}城市 × {n_days}天")
-
-    del pred_df, pred_feats, X_pred, y_pred_log, y_pred, pred_mat, scaled
+    nat = scaled.sum(axis=0)
+    print(f"    {year}: {n_cities_year}城市 × {n_days}天；全国逐日总量 变异系数 {nat.std() / nat.mean():.3f}")
     gc.collect()
-
-
-
-
+del pred_store
 
 print("\n[Step3] PART 5: 合并输出")
 
@@ -682,7 +863,6 @@ daily_panel["date"] = pd.to_datetime(daily_panel["date"])
 daily_panel["year"] = daily_panel["date"].dt.year
 daily_panel["month"] = daily_panel["date"].dt.month
 daily_panel["day"] = daily_panel["date"].dt.day
-
 
 cal_merge_s3 = cal[["flow_date", "day_status", "holiday_name",
                     "is_golden_week", "rest_streak_length",
@@ -699,7 +879,6 @@ daily_panel = daily_panel[[
 print(f"  最终面板: {len(daily_panel):,} 行")
 print(f"  城市数: {daily_panel.city_name.nunique()}")
 
-
 agg = daily_panel.groupby(["city_name", "year"])["tourists_10k"].sum().reset_index()
 agg = agg.merge(panel_s3[["city_name", "year", "tourists_final_10k"]],
                 on=["city_name", "year"], how="left")
@@ -712,33 +891,24 @@ daily_panel.to_csv(step3_path, index=False, encoding="utf-8-sig")
 print(f"  输出: {step3_path}")
 print(f"  Step 3 完成, 耗时 {time.time()-t1:.1f}s")
 
-
 del results_s3, city_daily_trips, climate_all_s3, climate_frames_s3
 del train_features_s3, X_s3, y_s3, y_s3_log, edges
-del poi_df_s3, city_panel_s3, daily_panel
+del scenic_s3, city_panel_s3, daily_panel
 gc.collect()
 
-
-
-
-
-
-
 print("\n\n")
-print("╔" + "═" * 68 + "╗")
-print("║     STEP 4: OD流预测 (LightGBM + 推-拉-阻力特征体系)       ║")
-print("╚" + "═" * 68 + "╝")
+print("STEP 4: OD流预测 (LightGBM + 推-拉-阻力特征体系)")
+print("-" * 70)
 print("""
 特征体系 (5组, 29特征):
   [1] 空间阻力: distance_km
-  [2] 目的地拉力: POI + 经济 + 年度游客 + 气候(tmean, precip)
+  [2] 目的地拉力: A级景区 + 经济 + 年度游客 + 气候(tmean, precip)
   [3] 出发地推力: 人口 + 消费力 + 气候(tmean, precip_heavy)
   [4] 时间调节: 月份 + 星期 + 日历特征
   [5] 气候交互: temp_diff
 """)
 
 t2 = time.time()
-
 
 print("[Step4] 1/8 加载基础数据...")
 
@@ -748,10 +918,9 @@ city_to_idx = {c: i for i, c in enumerate(cities_339)}
 dist_matrix = dist_df.values
 print(f"  距离矩阵: {dist_matrix.shape}")
 
-poi_df = pd.read_csv(FILE_POI)
-poi_features = ['scenic_n', 'museum_n', 'memorial_n', 'relig_n', 'zoo_bot_n',
-                'lodging_n', 'agency_n', 'resort_n', 'ski_n', 'hub_n', 'uniq10_n']
-print(f"  POI数据: {poi_df.shape[0]}条")
+scenic_df = scenic_cy.copy()
+DEST_SCENIC_COLS = ['n_5A', 'n_4A', 'n_3A', 'scenic_score']
+print(f"  A级景区数据: {scenic_df.shape[0]}条")
 
 calendar_df = pd.read_csv(FILE_CALENDAR)
 calendar_df['flow_date'] = pd.to_datetime(calendar_df['flow_date'])
@@ -767,7 +936,6 @@ print(f"  日历: {len(calendar_df)}天")
 
 annual_df = pd.read_csv(step1_path)
 print(f"  年度面板: {annual_df.shape}")
-
 
 print("  加载城市面板数据...")
 city_panel = pd.read_excel(FILE_CITY_PANEL, sheet_name='线性插值')
@@ -788,7 +956,6 @@ for col in panel_features:
     city_panel[col] = city_panel[col].fillna(province_means[col])
 print(f"  城市面板: {city_panel.city_name.nunique()}城市")
 
-
 print("\n[Step4] 2/8 计算气候特征...")
 
 climate_all = []
@@ -800,7 +967,6 @@ for year in YEARS:
         climate_all.append(clim[['flow_date', 'city_name', 'tmean_c', 'precip_mm']])
 climate_all = pd.concat(climate_all, ignore_index=True)
 
-
 climate_all['month'] = climate_all['flow_date'].dt.month
 climate_norm_s4 = (climate_all.groupby(['city_name', 'month'])[['tmean_c', 'precip_mm']]
                    .mean().reset_index()
@@ -810,7 +976,6 @@ climate_all = climate_all.merge(climate_norm_s4, on=['city_name', 'month'], how=
 climate_all['tmean_c'] = climate_all['tmean_c'].fillna(climate_all['tmean_clim'])
 climate_all['precip_mm'] = climate_all['precip_mm'].fillna(climate_all['precip_clim'])
 
-
 climate_all['precip_heavy'] = np.where(
     climate_all['precip_mm'].notna(),
     (climate_all['precip_mm'] > 10).astype(float),
@@ -819,7 +984,6 @@ climate_all = climate_all[['flow_date', 'city_name', 'tmean_c', 'precip_mm',
                            'precip_heavy']]
 del climate_norm_s4
 print(f"  气候数据: {len(climate_all)}条")
-
 
 print("\n[Step4] 3/8 准备训练数据...")
 
@@ -837,7 +1001,6 @@ train_pos.rename(columns={'Source_City_ZH': 'origin', 'Target_City_ZH': 'dest',
 train_pos['label'] = train_pos['trip_weight']
 train_pos['is_positive'] = 1
 print(f"  正样本: {len(train_pos)}条")
-
 
 print("  负采样中...")
 np.random.seed(42)
@@ -865,16 +1028,15 @@ print(f"  总训练集: {len(train_data)}条 (正负比 1:{NEG_RATIO})")
 del neg_samples, train_neg, edges_s4
 gc.collect()
 
-
 print("\n[Step4] 4/8 特征工程...")
 
-def build_features(df, dist_matrix, city_to_idx, poi_df, city_panel,
+
+def build_features(df, dist_matrix, city_to_idx, scenic_df, city_panel,
                    climate_all, calendar_df, annual_df):
 
     feats = pd.DataFrame(index=df.index)
     df_year = df['year'] if 'year' in df.columns else df['date'].dt.year
 
-    
     origin_idx = df['origin'].map(city_to_idx)
     dest_idx = df['dest'].map(city_to_idx)
     valid_mask = origin_idx.notna() & dest_idx.notna()
@@ -886,14 +1048,12 @@ def build_features(df, dist_matrix, city_to_idx, poi_df, city_panel,
 
     feats['distance_km'] = distances
 
-    
-    dest_poi = df[['dest']].copy()
-    dest_poi['year'] = df_year.values
-    dest_poi = dest_poi.merge(poi_df.rename(columns={'city': 'dest'}),
+    dest_scenic = df[['dest']].copy()
+    dest_scenic['year'] = df_year.values
+    dest_scenic = dest_scenic.merge(scenic_df.rename(columns={'city': 'dest'}),
                               on=['dest', 'year'], how='left')
-    dest_poi_cols = ['scenic_n', 'museum_n', 'lodging_n', 'resort_n']
-    for col in dest_poi_cols:
-        feats[f'dest_{col}'] = dest_poi[col].values if col in dest_poi.columns else np.nan
+    for col in DEST_SCENIC_COLS:
+        feats[f'dest_{col}'] = dest_scenic[col].values if col in dest_scenic.columns else np.nan
 
     dest_panel = df[['dest']].copy()
     dest_panel['year'] = df_year.values
@@ -916,7 +1076,6 @@ def build_features(df, dist_matrix, city_to_idx, poi_df, city_panel,
     feats['dest_tmean'] = dest_clim['tmean_c'].values
     feats['dest_precip'] = dest_clim['precip_mm'].values
 
-    
     orig_panel = df[['origin']].copy()
     orig_panel['year'] = df_year.values
     orig_panel = orig_panel.merge(
@@ -931,7 +1090,6 @@ def build_features(df, dist_matrix, city_to_idx, poi_df, city_panel,
     feats['orig_tmean'] = orig_clim['tmean_c'].values
     feats['orig_precip_heavy'] = orig_clim['precip_heavy'].values
 
-    
     cal_merge = df[['date']].merge(
         calendar_df.rename(columns={'flow_date': 'date'}),
         on='date', how='left')
@@ -942,12 +1100,8 @@ def build_features(df, dist_matrix, city_to_idx, poi_df, city_panel,
     feats['month'] = df['date'].dt.month
     feats['day_of_week'] = df['date'].dt.dayofweek
 
-    
     feats['temp_diff'] = feats['orig_tmean'] - feats['dest_tmean']
 
-    
-    
-    
     _cal_fill = [c for c in cal_features_s4 if c in feats.columns]
     if _cal_fill:
         feats[_cal_fill] = feats[_cal_fill].fillna(0)
@@ -955,10 +1109,9 @@ def build_features(df, dist_matrix, city_to_idx, poi_df, city_panel,
 
 print("  构建训练集特征...")
 train_features = build_features(train_data, dist_matrix, city_to_idx,
-                                poi_df, city_panel, climate_all, calendar_df, annual_df)
+                                scenic_df, city_panel, climate_all, calendar_df, annual_df)
 feature_cols = list(train_features.columns)
 print(f"  特征维度: {len(feature_cols)}")
-
 
 print("\n[Step4] 5/8 训练LightGBM模型...")
 
@@ -1011,7 +1164,6 @@ lgb_model = lgb.train(
 print(f"\n  最佳迭代: {lgb_model.best_iteration}")
 print(f"  验证RMSE: {lgb_model.best_score['valid_1']['rmse']:.4f}")
 
-
 step4_metrics = {
     'best_iteration': lgb_model.best_iteration,
     'max_rounds': 2000,
@@ -1035,10 +1187,7 @@ print(importance.head(15).to_string(index=False))
 del X, X_train, X_val, y_train, y_val, train_features, train_data
 gc.collect()
 
-
 print("\n[Step4] 6/8 全量OD流预测...")
-
-
 
 daily_tourism = pd.read_csv(step3_path, usecols=['city_name', 'date', 'tourists_10k'])
 daily_tourism['date'] = pd.to_datetime(daily_tourism['date'])
@@ -1050,7 +1199,6 @@ gc.collect()
 print("  预构建OD对与静态特征...")
 n_cities = len(cities_339)
 
-
 _o_grid = np.repeat(np.arange(n_cities, dtype=np.int32), n_cities)
 _d_grid = np.tile(np.arange(n_cities, dtype=np.int32), n_cities)
 _off_diag = _o_grid != _d_grid
@@ -1060,12 +1208,10 @@ del _o_grid, _d_grid, _off_diag
 n_od_pairs = len(origin_codes)
 print(f"  OD对数: {n_od_pairs}")
 
-
 dist_vec = dist_matrix[origin_codes, dest_codes].astype(np.float64)
 
 
 def _city_year_vec(src, city_col, val_col, year):
-
     if val_col not in src.columns:
         return np.full(n_cities, np.nan)
     sub = src.loc[src['year'] == year, [city_col, val_col]]
@@ -1074,7 +1220,6 @@ def _city_year_vec(src, city_col, val_col, year):
 
 
 def _year_climate_grid(year, year_dates):
-
     n_days = len(year_dates)
     date_pos = {d: i for i, d in enumerate(year_dates)}
     grids = {c: np.full((n_days, n_cities), np.nan)
@@ -1090,13 +1235,11 @@ def _year_climate_grid(year, year_dates):
     return grids
 
 
-
 _pred_col_names = (
     ['distance_km', 'dest_tmean', 'dest_precip', 'orig_tmean', 'orig_precip_heavy',
      'temp_diff', 'month', 'day_of_week',
      'dest_annual_tourists', 'orig_huji_pop', 'orig_gdp_per_capita']
-    + [f'dest_{c}' for c in ['scenic_n', 'museum_n', 'lodging_n', 'resort_n',
-                             'gdp', 'tertiary_industry']]
+    + [f'dest_{c}' for c in DEST_SCENIC_COLS + ['gdp', 'tertiary_industry']]
     + [c for c in cal_features_s4 if c in calendar_df.columns])
 _missing_pred_cols = [c for c in feature_cols if c not in _pred_col_names]
 if _missing_pred_cols:
@@ -1114,10 +1257,9 @@ def predict_year(year):
     precip_grid = clim_grid['precip_mm']
     pheavy_grid = clim_grid['precip_heavy']
 
-    
     dest_static = {}
-    for col in ['scenic_n', 'museum_n', 'lodging_n', 'resort_n']:
-        dest_static[f'dest_{col}'] = _city_year_vec(poi_df, 'city', col, year)
+    for col in DEST_SCENIC_COLS:
+        dest_static[f'dest_{col}'] = _city_year_vec(scenic_df, 'city', col, year)
     for col in ['gdp', 'tertiary_industry']:
         dest_static[f'dest_{col}'] = _city_year_vec(city_panel, 'city_name', col, year)
     dest_static['dest_annual_tourists'] = _city_year_vec(
@@ -1158,7 +1300,7 @@ def predict_year(year):
             col_data['orig_tmean'] = t_day[origin_codes]
             col_data['dest_precip'] = precip_grid[di][dest_codes]
             col_data['orig_precip_heavy'] = pheavy_grid[di][origin_codes]
-            
+
             col_data['temp_diff'] = col_data['orig_tmean'] - col_data['dest_tmean']
 
             if date in year_cal.index:
@@ -1181,7 +1323,6 @@ def predict_year(year):
             y_pred = np.maximum(np.expm1(lgb_model.predict(X_pred)), 0)
             del X_pred
 
-            
             targets = np.array([daily_arrivals.get((c, date), 0.0)
                                 for c in cities_339], dtype=np.float64)
             targets = np.where(np.isfinite(targets) & (targets > 0), targets, 0.0)
@@ -1189,8 +1330,7 @@ def predict_year(year):
             scale = np.zeros(n_cities)
             ok = (col_sums > 0) & (targets > 0)
             scale[ok] = targets[ok] / col_sums[ok]
-            
-            
+
             month_flows.append((y_pred * scale[dest_codes]).astype(np.float32))
             del y_pred
 
@@ -1205,7 +1345,7 @@ def predict_year(year):
             'date': np.repeat(date_strs, n_od_pairs),
             'flow_10k': flow_concat
         })
-        
+
         month_result.to_csv(out_file, mode='w' if first_write else 'a',
                             header=first_write, index=False,
                             encoding='utf-8-sig' if first_write else 'utf-8')
@@ -1221,14 +1361,11 @@ def predict_year(year):
     return n_rows_total, total_flow_year
 
 
-
 print("\n[Step4] 7/8 逐年预测并保存...")
 
 existing_years = [y for y in YEARS if (OUTPUT_DIR / f"od_tourism_flow_{y}.csv").exists()]
 
 if SKIP_PREDICT_IF_EXISTS and len(existing_years) == len(YEARS):
-    
-    
     print(f"  跳过预测: {len(existing_years)} 个年度文件已存在 ({YEARS[0]}-{YEARS[-1]})")
     print("  如需强制重新生成, 把顶部 SKIP_PREDICT_IF_EXISTS 改为 False")
 else:
@@ -1240,16 +1377,9 @@ else:
         print(f"  {year}: {n_rows:,} 条, 总流量 {total_flow:.0f} 万人次 -> {out_file.name}")
         gc.collect()
 
-
 print("\n[Step4] 8/8 保存模型信息...")
 
-
 importance.to_csv(OUTPUT_DIR / "od_flow_feature_importance.csv", index=False, encoding='utf-8-sig')
-
-
-
-
-
 
 model_path = OUTPUT_DIR / "od_flow_lgbm_model.txt"
 model_path.write_text(
@@ -1265,7 +1395,7 @@ feature_doc = """
    - distance_km: 球面距离
 
 2. 目的地拉力 (Pull) - 9个特征
-   POI: dest_scenic_n, dest_museum_n, dest_lodging_n, dest_resort_n
+   A级景区: dest_n_5A, dest_n_4A, dest_n_3A, dest_scenic_score
    经济: dest_gdp, dest_tertiary_industry
    规模: dest_annual_tourists
    气候: dest_tmean, dest_precip
@@ -1285,9 +1415,6 @@ feature_doc = """
 with open(OUTPUT_DIR / "feature_selection_doc.txt", 'w', encoding='utf-8') as f:
     f.write(feature_doc)
 
-
-
-
 total_time = time.time() - t0
 print("\n\n")
 print("=" * 70)
@@ -1296,14 +1423,18 @@ print("=" * 70)
 print(f"  总耗时: {total_time/60:.1f} 分钟")
 print(f"  输出目录: {OUTPUT_DIR}")
 print(f"")
-print(f"  Step 1 产出:")
-print(f"    - annual_tourism_panel_339x10.csv (339城市×10年 年度面板)")
+print(f"  Step 0–1 产出:")
+print(f"    - city_scenic_A_2023.csv")
+print(f"    - annual_tourism_panel_339x10.csv")
 print(f"    - ols_model_summary.txt")
+print(f"  Step 2 产出:")
+print(f"    - mig_city_inflow_daily.csv")
+print(f"    - migration_fluctuation_lambda.txt")
 print(f"  Step 3 产出:")
-print(f"    - daily_tourism_panel_339_v2.csv (339城市×3652天 日度面板)")
-print(f"    - step3_feature_importance.csv (LightGBM特征重要度)")
+print(f"    - daily_tourism_panel_339_v2.csv")
+print(f"    - step3_feature_importance.csv")
 print(f"  Step 4 产出:")
-print(f"    - od_tourism_flow_{{year}}.csv (2012-2021, 逐日OD流)")
+print(f"    - od_tourism_flow_{{year}}.csv")
 print(f"    - od_flow_lgbm_model.txt")
 print(f"    - od_flow_feature_importance.csv")
 print(f"    - feature_selection_doc.txt")
