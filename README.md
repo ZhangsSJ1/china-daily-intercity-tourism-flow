@@ -1,4 +1,4 @@
-[README.md](https://github.com/user-attachments/files/36075454/README.md)
+
 # A Daily Intercity Tourism Flow Dataset for China (2012–2021)
 
 This repository contains the code used to build a daily intercity tourism flow dataset for mainland China.
